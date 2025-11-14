@@ -1,5 +1,78 @@
 #!/bin/bash
 
+# Function to display help information
+show_help() {
+    cat << EOF
+Usage: $0 [OPTIONS] [USB_DEVICE] [P3_DEVICE] [P4_DEVICE]
+
+Deploy HVISOR UEFI files to SSD partitions.
+
+Modes:
+  1. Automatic mode (no arguments):
+     - Automatically mounts /dev/sda1 as USB drive
+     - Automatically mounts /dev/nvme0n1p3 and /dev/nvme0n1p4
+     - Looks for deploy directory in USB drive
+
+  2. Manual mode (with arguments):
+     - Requires USB device, P3 device, and P4 device paths
+     - Can use position arguments or option arguments
+
+Position Arguments:
+  USB_DEVICE    Block device path for USB drive (e.g., /dev/sda1)
+  P3_DEVICE     Block device path for partition 3 (e.g., /dev/nvme0n1p3, /dev/sdb3)
+  P4_DEVICE     Block device path for partition 4 (e.g., /dev/nvme0n1p4, /dev/sdb4)
+
+Options:
+  -h, --help              Show this help message
+  -l, --list              List all available block devices and partitions
+  -u, --usb DEVICE        USB device path
+  -3, --p3 DEVICE         Partition 3 device path
+  -4, --p4 DEVICE         Partition 4 device path
+
+Examples:
+  # List all available devices
+  $0 --list
+
+  # Automatic mode
+  $0
+
+  # Manual mode with position arguments
+  $0 /dev/sda1 /dev/nvme0n1p3 /dev/nvme0n1p4
+
+  # Manual mode with option arguments
+  $0 --usb /dev/sda1 --p3 /dev/sdb3 --p4 /dev/sdb4
+
+Requirements:
+  - USB device must contain a 'deploy' directory with:
+    * HVISOR_UEFI.EFI
+    * DEPLOY_OVERLAY/
+    * root_linux_kernel_modules_6_11_6/lib/modules/
+  - Partition 3 must be formatted as FAT32 (vfat)
+  - Partition 4 must be formatted as ext4
+
+EOF
+}
+
+# Function to list all available block devices and partitions
+list_devices() {
+    # Check if lsblk is available
+    if ! command -v lsblk >/dev/null 2>&1; then
+        echo "Error: lsblk command not found. Please install util-linux package."
+        exit 1
+    fi
+    
+    echo "Available Partitions:"
+    echo ""
+    
+    # Show only partitions using list format with TYPE column
+    lsblk -lno NAME,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINT -p 2>/dev/null | \
+        awk '$2=="part" {printf "%-20s %-10s %-15s %-10s %s\n", $1, $3, $4, $5, $6}' | \
+        sed '1i\DEVICE               FSTYPE     LABEL          SIZE       MOUNTPOINT\n--------------------------------------------------------------------------------'
+    
+    echo ""
+    echo "Usage: $0 --usb <device> --p3 <device> --p4 <device>"
+}
+
 # Function to mount drive
 mount_drive() {
     local drive="$1"
@@ -54,100 +127,165 @@ cleanup() {
     done
 }
 
-# Set up cleanup on script exit and interrupt
-trap cleanup EXIT INT TERM
-
 # Create temporary mount points
 PARTITION3_MOUNTPOINT="/tmp/hvisor_p3_$$"
 PARTITION4_MOUNTPOINT="/tmp/hvisor_p4_$$"
 USB_MOUNTPOINT="/tmp/hvisor_usb_$$"
 
-# If no arguments provided, perform automatic mounting
+# Initialize variables
+USB_DEVICE=""
+P3_DEVICE=""
+P4_DEVICE=""
+
+# Parse command line arguments - handle help and list first (no cleanup needed)
 if [ $# -eq 0 ]; then
+    # Automatic mode - no arguments provided
+    USB_DEVICE="/dev/sda1"
+    P3_DEVICE="/dev/nvme0n1p3"
+    P4_DEVICE="/dev/nvme0n1p4"
     echo "No arguments provided. Performing automatic mounting..."
-    
-    # Create mount points
-    mkdir -p "$PARTITION3_MOUNTPOINT" "$PARTITION4_MOUNTPOINT" "$USB_MOUNTPOINT" || {
-        echo "Error: Failed to create mount points"
-        exit 1
-    }
-    
-    # Use /dev/sda1 as the USB drive
-    selected_drive="/dev/sda1"
-    echo "Using USB drive: $selected_drive"
-    
-    # Check if device exists
-    if ! check_device "$selected_drive"; then
-        echo "Error: USB drive not found"
-        exit 1
-    fi
-    
-    if ! mount_drive "$selected_drive" "$USB_MOUNTPOINT"; then
-        echo "Error: Failed to mount USB drive"
-        exit 1
-    fi
-    
-    # Set deploy directory
-    DEPLOY_DIR="$USB_MOUNTPOINT/deploy"
-    
-    if [ ! -d "$DEPLOY_DIR" ]; then
-        echo "Error: deploy directory not found in USB drive"
-        exit 1
-    else
-        echo "Deploy directory found in USB drive: contents: $(ls -la $DEPLOY_DIR)"
-    fi
-    
-    # Mount partitions
-    echo "Mounting partitions..."
-    
-    # Check partition formats before mounting
-    echo "Checking partition formats..."
-    if ! check_partition_format "/dev/nvme0n1p3" "vfat"; then
-        echo "Error: Partition 3 must be FAT32 format"
-        exit 1
-    fi
-    
-    if ! check_partition_format "/dev/nvme0n1p4" "ext4"; then
-        echo "Error: Partition 4 must be ext4 format"
-        exit 1
-    fi
-    
-    if ! mount_drive "/dev/nvme0n1p3" "$PARTITION3_MOUNTPOINT"; then
-        echo "Error: Failed to mount partition 3"
-        exit 1
-    fi
-    
-    if ! mount_drive "/dev/nvme0n1p4" "$PARTITION4_MOUNTPOINT"; then
-        echo "Error: Failed to mount partition 4"
-        exit 1
-    fi
+    echo "Using defaults: USB=$USB_DEVICE, P3=$P3_DEVICE, P4=$P4_DEVICE"
+elif [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    show_help
+    exit 0
+elif [ "$1" = "-l" ] || [ "$1" = "--list" ]; then
+    list_devices
+    exit 0
 else
-    # Use provided arguments
-    if [ $# -ne 3 ]; then
-        echo "Usage: $0 [<deploy_dir> <partition3_mountpoint> <partition4_mountpoint>]"
-        echo "If no arguments are provided, script will attempt automatic mounting"
-        exit 1
+    # Parse arguments - check if using option format or position format
+    if [[ "$1" =~ ^- ]]; then
+        # Option format: --usb, --p3, --p4
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -u|--usb)
+                    USB_DEVICE="$2"
+                    shift 2
+                    ;;
+                -3|--p3)
+                    P3_DEVICE="$2"
+                    shift 2
+                    ;;
+                -4|--p4)
+                    P4_DEVICE="$2"
+                    shift 2
+                    ;;
+                -h|--help)
+                    show_help
+                    exit 0
+                    ;;
+                -l|--list)
+                    list_devices
+                    exit 0
+                    ;;
+                *)
+                    echo "Error: Unknown option '$1'"
+                    echo "Use --help for usage information"
+                    exit 1
+                    ;;
+            esac
+        done
+        
+        # Validate all required options are provided
+        if [ -z "$USB_DEVICE" ] || [ -z "$P3_DEVICE" ] || [ -z "$P4_DEVICE" ]; then
+            echo "Error: All three device paths must be provided (--usb, --p3, --p4)"
+            echo "Use --help for usage information"
+            exit 1
+        fi
+    else
+        # Position format: USB_DEVICE P3_DEVICE P4_DEVICE
+        if [ $# -ne 3 ]; then
+            echo "Error: Manual mode requires exactly 3 arguments: USB_DEVICE P3_DEVICE P4_DEVICE"
+            echo "Use --help for usage information"
+            exit 1
+        fi
+        USB_DEVICE="$1"
+        P3_DEVICE="$2"
+        P4_DEVICE="$3"
     fi
     
-    DEPLOY_DIR="$1"
-    PARTITION3_MOUNTPOINT="$2"
-    PARTITION4_MOUNTPOINT="$3"
+    echo "Manual mode: USB=$USB_DEVICE, P3=$P3_DEVICE, P4=$P4_DEVICE"
 fi
 
-# Check if deploy directory exists
+# Validate all devices exist
+echo "Validating devices..."
+if ! check_device "$USB_DEVICE"; then
+    echo "Error: USB device '$USB_DEVICE' does not exist or is not a block device"
+    exit 1
+fi
+
+if ! check_device "$P3_DEVICE"; then
+    echo "Error: P3 device '$P3_DEVICE' does not exist or is not a block device"
+    exit 1
+fi
+
+if ! check_device "$P4_DEVICE"; then
+    echo "Error: P4 device '$P4_DEVICE' does not exist or is not a block device"
+    exit 1
+fi
+
+# Set up cleanup on script exit and interrupt (only needed when mounting)
+trap cleanup EXIT INT TERM
+
+# Create mount points
+mkdir -p "$PARTITION3_MOUNTPOINT" "$PARTITION4_MOUNTPOINT" "$USB_MOUNTPOINT" || {
+    echo "Error: Failed to create mount points"
+    exit 1
+}
+
+# Mount USB drive
+echo "Mounting USB drive: $USB_DEVICE"
+if ! mount_drive "$USB_DEVICE" "$USB_MOUNTPOINT"; then
+    echo "Error: Failed to mount USB drive"
+    exit 1
+fi
+
+# Set deploy directory
+DEPLOY_DIR="$USB_MOUNTPOINT/deploy"
+
 if [ ! -d "$DEPLOY_DIR" ]; then
-    echo "Error: Deploy directory '$DEPLOY_DIR' does not exist"
+    echo "Error: deploy directory not found in USB drive"
+    exit 1
+else
+    echo "Deploy directory found in USB drive: contents: $(ls -la $DEPLOY_DIR)"
+fi
+
+# Check partition formats before mounting
+echo "Checking partition formats..."
+if ! check_partition_format "$P3_DEVICE" "vfat"; then
+    echo "Error: Partition 3 ($P3_DEVICE) must be FAT32 format"
     exit 1
 fi
 
-# Check if mount points exist
-if [ ! -d "$PARTITION3_MOUNTPOINT" ]; then
-    echo "Error: Partition 3 mount point '$PARTITION3_MOUNTPOINT' does not exist"
+if ! check_partition_format "$P4_DEVICE" "ext4"; then
+    echo "Error: Partition 4 ($P4_DEVICE) must be ext4 format"
     exit 1
 fi
 
-if [ ! -d "$PARTITION4_MOUNTPOINT" ]; then
-    echo "Error: Partition 4 mount point '$PARTITION4_MOUNTPOINT' does not exist"
+# Mount partitions
+echo "Mounting partitions..."
+if ! mount_drive "$P3_DEVICE" "$PARTITION3_MOUNTPOINT"; then
+    echo "Error: Failed to mount partition 3"
+    exit 1
+fi
+
+if ! mount_drive "$P4_DEVICE" "$PARTITION4_MOUNTPOINT"; then
+    echo "Error: Failed to mount partition 4"
+    exit 1
+fi
+
+# Verify mount points are mounted
+if ! mountpoint -q "$PARTITION3_MOUNTPOINT"; then
+    echo "Error: Partition 3 mount point '$PARTITION3_MOUNTPOINT' is not mounted"
+    exit 1
+fi
+
+if ! mountpoint -q "$PARTITION4_MOUNTPOINT"; then
+    echo "Error: Partition 4 mount point '$PARTITION4_MOUNTPOINT' is not mounted"
+    exit 1
+fi
+
+if ! mountpoint -q "$USB_MOUNTPOINT"; then
+    echo "Error: USB mount point '$USB_MOUNTPOINT' is not mounted"
     exit 1
 fi
 

@@ -1,3 +1,5 @@
+#!/bin/bash
+
 DEPLOY_OVERLAY_ROOT=DEPLOY_OVERLAY
 TOOL_DIR=tool
 
@@ -136,6 +138,23 @@ sudo touch /mnt/this_is_virtio_blk_rootfs
 # also sync etc/profile to nonroot zones
 sudo cp $BUILDROOT_DIR/rootfs_ramdisk_overlay/etc/profile /mnt/etc/profile
 sudo cp $BUILDROOT_DIR/rootfs_ramdisk_overlay/etc/inittab_nonroot /mnt/etc/inittab # use nonroot inittab with agetty on hvc0
+
+# copy nonroot linux kernel modules into the ext4 image
+# The directory structure is: nonroot_linux_kernel_modules_6_13_7/lib/modules/6.13.7/
+# Only copy modules directory to avoid affecting other lib contents
+if [ -d "deploy/nonroot_linux_kernel_modules_6_13_7/lib/modules" ]; then
+    sudo mkdir -p /mnt/lib/modules
+    sudo cp -r deploy/nonroot_linux_kernel_modules_6_13_7/lib/modules/* /mnt/lib/modules/
+    if [ $? -ne 0 ]; then
+        echo "Error: Failed to copy nonroot kernel modules into ext4 image"
+        sudo umount /mnt
+        exit 1
+    fi
+else
+    echo "Error: nonroot_linux_kernel_modules_6_13_7/lib/modules directory does not exist"
+    sudo umount /mnt
+    exit 1
+fi
 
 sudo ls -l /mnt
 sudo umount /mnt
