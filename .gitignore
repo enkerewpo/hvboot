@@ -150,3 +150,5 @@ deploy
 hda-contents
 
 firmware/RISCV_VIRT_VARS.fd
+
+BUILD_*.txt

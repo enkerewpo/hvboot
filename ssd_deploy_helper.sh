@@ -1,190 +1,291 @@
+#!/bin/bash
+# ┌──────────────────────────────────────────────────────────────────┐
+# │  ssd_deploy_helper.sh — build deploy/ package from build output │
+# │  Run after: ./make_world && ./make_loongarch64                  │
+# └──────────────────────────────────────────────────────────────────┘
+
+set -eo pipefail
+
+RST='\033[0m'; BOLD='\033[1m'; DIM='\033[2m'
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+CYAN='\033[0;36m'; WHITE='\033[1;37m'
+
+die()  { echo -e "  ${RED}✗${RST} $*"; exit 1; }
+ok()   { echo -e "  ${GREEN}✓${RST} $*"; }
+info() { echo -e "  ${DIM}$*${RST}"; }
+warn() { echo -e "  ${YELLOW}!${RST} $*"; }
+
+term_width() { echo "${COLUMNS:-$(tput cols 2>/dev/null || echo 72)}"; }
+ruler() { local w=$(term_width); printf '─%.0s' $(seq 1 $((w > 72 ? 72 : w))); }
+
+# ── Spinner for heavy commands ───────────────────────────────────────
+spin_chars='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+
+run_step() {
+    local desc="$1"; shift
+    local step_start=$(date +%s)
+    local logfile=$(mktemp)
+    local pidfile=$(mktemp)
+
+    # Spinner in background — watches logfile for progress
+    (
+        local idx=0
+        while [ -f "$pidfile" ]; do
+            local now=$(date +%s)
+            local elapsed=$((now - step_start))
+            local c="${spin_chars:$((idx % ${#spin_chars})):1}"
+            idx=$((idx + 1))
+            local tail=$(tail -1 "$logfile" 2>/dev/null | tr -d '\r' | tr -s '[:space:]' ' ')
+            local w=$(term_width)
+            local avail=$((w - 30))
+            if [ -n "$tail" ] && [ "$avail" -gt 10 ]; then
+                [ "${#tail}" -gt "$avail" ] && tail="${tail:0:$((avail-1))}…"
+                printf "\r\033[K  ${CYAN}%s${RST} %ds %s ${DIM}%s${RST}" "$c" "$elapsed" "$desc" "$tail"
+            else
+                printf "\r\033[K  ${CYAN}%s${RST} %ds %s" "$c" "$elapsed" "$desc"
+            fi
+            sleep 0.08
+        done
+    ) &
+    local spin_pid=$!
+
+    # Run in subshell so set -e failures don't kill the main script
+    local rc=0
+    ( "$@" ) >> "$logfile" 2>&1 || rc=$?
+
+    # Stop spinner
+    rm -f "$pidfile"
+    kill $spin_pid 2>/dev/null; wait $spin_pid 2>/dev/null
+
+    local elapsed=$(( $(date +%s) - step_start ))
+    if [ "$rc" -eq 0 ]; then
+        printf "\r\033[K  ${GREEN}✓${RST} %ds %s\n" "$elapsed" "$desc"
+    else
+        printf "\r\033[K  ${RED}✗${RST} %ds %s\n" "$elapsed" "$desc"
+        echo ""
+        echo -e "  ${RED}${BOLD}error output:${RST}"
+        tail -10 "$logfile" 2>/dev/null | while IFS= read -r l; do
+            echo -e "  ${DIM}│${RST} $l"
+        done
+        echo ""
+    fi
+    rm -f "$logfile"
+    return $rc
+}
+
+# ── Sudo upfront ─────────────────────────────────────────────────────
+if ! sudo -n true 2>/dev/null; then
+    echo -e "${YELLOW}⚡${RST} sudo required for deploy packaging"
+    sudo -v || die "sudo auth failed"
+fi
+
+# ── Config ───────────────────────────────────────────────────────────
 DEPLOY_OVERLAY_ROOT=DEPLOY_OVERLAY
 TOOL_DIR=tool
 
-rm -rf deploy
-if [ ! -d "deploy" ]; then
-    mkdir -p deploy
-    mkdir -p deploy/$DEPLOY_OVERLAY_ROOT
-    mkdir -p deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR
-    mkdir -p deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/nonroot
-    # mkdir -p deploy/EFI/BOOT
-    mkdir -p deploy/maintenance
-fi
-
-# parse .config to get important paths
-# #
-# Automatically generated file; DO NOT EDIT.
-# hvisor UEFI Boot Image Packer Configuration Menu
-#
-# CONFIG_TARGET_ARCH_LOONGARCH64=y
-# # CONFIG_TARGET_ARCH_AARCH64 is not set
-# CONFIG_CROSS_COMPILE="loongarch64-unknown-linux-gnu-"
-# CONFIG_EMBEDDED_HVISOR_BIN_PATH="../hvisor/target/loongarch64-unknown-none/debug/hvisor.bin"
-# CONFIG_EMBEDDED_VMLINUX_PATH="../hvisor-la64-linux/target/root/vmlinux.bin"
-# CONFIG_HVISOR_SRC_DIR="../hvisor"
-# CONFIG_HVISOR_LA64_LINUX_DIR="../hvisor-la64-linux"
-# CONFIG_BUILDROOT_DIR="../buildroot-loongarch64"
-# CONFIG_HVISOR_TOOL_DIR="../hvisor-tool"
-# CONFIG_HVISOR_LOG_LEVEL="info"
+[ -f ".config" ] || die ".config not found"
 
 HVISOR_UEFI_IMAGE=./BOOTLOONGARCH64.EFI
 HVISOR_SRC_DIR=$(grep "^CONFIG_HVISOR_SRC_DIR=" .config | cut -d'"' -f2)
 HVISOR_LINUX_SRC=$(grep "^CONFIG_HVISOR_LA64_LINUX_DIR=" .config | cut -d'"' -f2)
 BUILDROOT_DIR=$(grep "^CONFIG_BUILDROOT_DIR=" .config | cut -d'"' -f2)
 HVISOR_TOOL_DIR=$(grep "^CONFIG_HVISOR_TOOL_DIR=" .config | cut -d'"' -f2)
+OVERLAY_DIR="$BUILDROOT_DIR/rootfs_ramdisk_overlay"
 
-# Debug output
-echo "Parsed values from .config:"
-echo "HVISOR_SRC_DIR: $HVISOR_SRC_DIR"
-echo "HVISOR_LINUX_SRC: $HVISOR_LINUX_SRC"
-echo "BUILDROOT_DIR: $BUILDROOT_DIR"
-echo "HVISOR_TOOL_DIR: $HVISOR_TOOL_DIR"
+[ -d "$HVISOR_LINUX_SRC" ] || die "HVISOR_LINUX_SRC not found: $HVISOR_LINUX_SRC"
+[ -d "$BUILDROOT_DIR" ]    || die "BUILDROOT_DIR not found: $BUILDROOT_DIR"
+[ -f "$HVISOR_UEFI_IMAGE" ] || die "HVISOR_UEFI_IMAGE not found: $HVISOR_UEFI_IMAGE"
 
-# Check if .config exists
-if [ ! -f ".config" ]; then
-    echo "Error: .config file does not exist"
-    exit 1
+rootfs_cpio_gz="$BUILDROOT_DIR/output/images/rootfs.cpio.gz"
+[ -f "$rootfs_cpio_gz" ] || die "rootfs.cpio.gz not found at $rootfs_cpio_gz"
+
+CHOSEN_ROOT=$(cat "$HVISOR_LINUX_SRC/chosen_root" 2>/dev/null || echo "unknown")
+CHOSEN_NONROOT=$(cat "$HVISOR_LINUX_SRC/chosen_nonroot" 2>/dev/null || echo "unknown")
+
+# Zone list from zones.json
+ZONES_CONFIG="zones.json"
+if [ -f "$ZONES_CONFIG" ]; then
+    ZONE_NAMES=$(jq -r '.nonroot[].name' "$ZONES_CONFIG" 2>/dev/null)
+else
+    ZONE_NAMES="linux1 linux2 linux3"
+    warn "zones.json not found, defaulting to: $ZONE_NAMES"
 fi
 
-# Verify required directories and files exist
-if [ ! -d "$HVISOR_LINUX_SRC" ]; then
-    echo "Error: HVISOR_LINUX_SRC directory ($HVISOR_LINUX_SRC) does not exist"
-    exit 1
+# ── Header ───────────────────────────────────────────────────────────
+
+echo ""
+echo -e "${CYAN}$(ruler)${RST}"
+echo -e "${CYAN}${BOLD}  deploy package builder${RST}"
+echo -e "${DIM}  root: $CHOSEN_ROOT  •  nonroot: $CHOSEN_NONROOT${RST}"
+echo -e "${CYAN}$(ruler)${RST}"
+echo ""
+
+# ── Clean & create structure ─────────────────────────────────────────
+
+rm -rf deploy
+mkdir -p deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/nonroot
+mkdir -p deploy/$DEPLOY_OVERLAY_ROOT/etc
+mkdir -p deploy/maintenance
+ok "deploy/ directory created"
+
+# ── EFI image ────────────────────────────────────────────────────────
+
+cp "$HVISOR_UEFI_IMAGE" deploy/HVISOR_UEFI.EFI
+ok "HVISOR_UEFI.EFI  ${DIM}($(ls -lh "$HVISOR_UEFI_IMAGE" | awk '{print $5}'))${RST}"
+
+# ── Kernel modules ───────────────────────────────────────────────────
+
+if [ -d "$HVISOR_LINUX_SRC/target/root/kernel_modules" ]; then
+    cp -r "$HVISOR_LINUX_SRC/target/root/kernel_modules" "deploy/root_linux_kernel_modules_${CHOSEN_ROOT}"
+    ok "root kernel modules  ${DIM}(${CHOSEN_ROOT})${RST}"
 fi
 
-if [ ! -d "$BUILDROOT_DIR" ]; then
-    echo "Error: BUILDROOT_DIR ($BUILDROOT_DIR) does not exist"
-    exit 1
+# Use first zone's modules (all nonroot zones share the same kernel)
+first_zone=$(echo "$ZONE_NAMES" | head -1)
+if [ -d "$HVISOR_LINUX_SRC/target/nonroot-${first_zone}/kernel_modules" ]; then
+    cp -r "$HVISOR_LINUX_SRC/target/nonroot-${first_zone}/kernel_modules" "deploy/nonroot_linux_kernel_modules_${CHOSEN_NONROOT}"
+    ok "nonroot kernel modules  ${DIM}(${CHOSEN_NONROOT})${RST}"
 fi
 
-if [ ! -f "$HVISOR_UEFI_IMAGE" ]; then
-    echo "Error: HVISOR_UEFI_IMAGE ($HVISOR_UEFI_IMAGE) does not exist"
-    exit 1
-fi
+# ── Nonroot vmlinux binaries ─────────────────────────────────────────
 
-rootfs_cpio_gz=$BUILDROOT_DIR/output/images/rootfs.cpio.gz
-echo "Looking for rootfs.cpio.gz at: $rootfs_cpio_gz"
-
-if [ ! -f "$rootfs_cpio_gz" ]; then
-    echo "Error: rootfs.cpio.gz ($rootfs_cpio_gz) does not exist"
-    echo "Please ensure buildroot has been built and the file exists at the expected location"
-    exit 1
-fi
-
-# copy hvisor UEFI image
-cp $HVISOR_UEFI_IMAGE deploy/HVISOR_UEFI.EFI
-
-# copy root linux kernel modules
-cp -r $HVISOR_LINUX_SRC/target/root/kernel_modules deploy/root_linux_kernel_modules_6_11_6
-
-# copy nonroot linux kernel modules, use nonroot-linux1's because all nonroot has the same kernel
-NONROOT_KERNEL_MODULES_ZONE_NAME="linux1"
-cp -r $HVISOR_LINUX_SRC/target/nonroot-$NONROOT_KERNEL_MODULES_ZONE_NAME/kernel_modules deploy/nonroot_linux_kernel_modules_6_13_7
-
-# copy nonroot linux vmlinux
-for nonroot_vmlinux in $HVISOR_LINUX_SRC/target/nonroot-linux*/vmlinux-linux*.bin; do
-    zone_name=$(basename $(dirname $nonroot_vmlinux) | sed 's/nonroot-//')
-    cp $nonroot_vmlinux deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/nonroot/vmlinux-$zone_name.bin
+for vmlinux in "$HVISOR_LINUX_SRC"/target/nonroot-linux*/vmlinux-linux*.bin; do
+    [ -f "$vmlinux" ] || continue
+    zone=$(basename "$(dirname "$vmlinux")" | sed 's/nonroot-//')
+    cp "$vmlinux" "deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/nonroot/vmlinux-${zone}.bin"
+    ok "vmlinux-${zone}.bin"
 done
 
-cp $rootfs_cpio_gz deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/rootfs.cpio.gz
-dd if=/dev/zero of=deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/_.ext4 bs=1M count=256
-if [ $? -ne 0 ]; then
-    echo "Error: Failed to create ext4 image"
-    exit 1
-fi
+# ── Nonroot virtio-blk disk images ──────────────────────────────────
 
-sudo mkfs.ext4 deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/_.ext4
-if [ $? -ne 0 ]; then
-    echo "Error: Failed to format ext4 image"
-    exit 1
-fi
+info "creating nonroot ext4 disk images..."
 
-if [ ! -d "/mnt" ]; then
-    sudo mkdir -p /mnt
-fi
+# Create template ext4 image from rootfs.cpio.gz
+build_nonroot_disk() {
+    local tmpdisk="deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/_.ext4"
+    local tmpcpio="deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/rootfs.cpio"
 
-sudo mount -o loop deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/_.ext4 /mnt
-if [ $? -ne 0 ]; then
-    echo "Error: Failed to mount ext4 image"
-    exit 1
-fi
+    cp "$rootfs_cpio_gz" "deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/rootfs.cpio.gz"
+    dd if=/dev/zero of="$tmpdisk" bs=1M count=256 status=none
+    sudo mkfs.ext4 -q "$tmpdisk"
+    sudo mkdir -p /mnt/deploy_tmp
+    sudo mount -o loop "$tmpdisk" /mnt/deploy_tmp
 
-gunzip -c deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/rootfs.cpio.gz > deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/rootfs.cpio
-if [ $? -ne 0 ]; then
-    echo "Error: Failed to extract rootfs.cpio.gz"
-    sudo umount /mnt
-    exit 1
-fi
+    gunzip -c "deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/rootfs.cpio.gz" > "$tmpcpio"
+    cd /mnt/deploy_tmp && sudo cpio -id --quiet < "$OLDPWD/$tmpcpio"
+    cd "$OLDPWD"
 
-WORK_DIR=$(pwd)
-cd /mnt && sudo cpio -id < $WORK_DIR/deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/rootfs.cpio
-if [ $? -ne 0 ]; then
-    echo "Error: Failed to extract rootfs.cpio"
-    cd - > /dev/null
-    sudo umount /mnt
-    exit 1
-fi
-cd - > /dev/null
+    # Clean up guest rootfs
+    sudo rm -rf /mnt/deploy_tmp/$TOOL_DIR /mnt/deploy_tmp/*.sh /mnt/deploy_tmp/nohup*
+    echo "nonroot-dedsec" | sudo tee /mnt/deploy_tmp/etc/hostname > /dev/null
+    sudo touch /mnt/deploy_tmp/this_is_virtio_blk_rootfs
 
-sudo rm -rf /mnt/$TOOL_DIR
-sudo rm -rf /mnt/*.sh
-sudo rm -rf /mnt/nohup*
-sudo rm -f /mnt/etc/hostname
-sudo echo "nonroot-dedsec" | sudo tee /mnt/etc/hostname
-sudo touch /mnt/this_is_virtio_blk_rootfs
-# also sync etc/profile to nonroot zones
-sudo cp $BUILDROOT_DIR/rootfs_ramdisk_overlay/etc/profile /mnt/etc/profile
-sudo cp $BUILDROOT_DIR/rootfs_ramdisk_overlay/etc/inittab_nonroot /mnt/etc/inittab # use nonroot inittab with agetty on hvc0
+    # Sync configs from overlay
+    [ -f "$OVERLAY_DIR/etc/profile" ] && sudo cp "$OVERLAY_DIR/etc/profile" /mnt/deploy_tmp/etc/profile
+    [ -f "$OVERLAY_DIR/etc/inittab_nonroot" ] && sudo cp "$OVERLAY_DIR/etc/inittab_nonroot" /mnt/deploy_tmp/etc/inittab
 
-sudo ls -l /mnt
-sudo umount /mnt
-if [ $? -ne 0 ]; then
-    echo "Error: Failed to unmount /mnt"
-    exit 1
-fi
+    # Copy nonroot kernel modules into the image
+    local mod_src="deploy/nonroot_linux_kernel_modules_${CHOSEN_NONROOT}/lib/modules"
+    if [ -d "$mod_src" ]; then
+        sudo mkdir -p /mnt/deploy_tmp/lib/modules
+        sudo cp -r "$mod_src"/. /mnt/deploy_tmp/lib/modules/
+    fi
 
-nonroot_zones=("linux1" "linux2" "linux3")
-for zone_name in ${nonroot_zones[@]}; do
-    cp deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/_.ext4 deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/$zone_name-disk.ext4
-done
+    sudo umount /mnt/deploy_tmp
+    sudo rmdir /mnt/deploy_tmp 2>/dev/null || true
 
-rm -rf deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/_.ext4
-rm -rf deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/rootfs.cpio
+    # Duplicate template for each zone
+    for zone in $ZONE_NAMES; do
+        cp "$tmpdisk" "deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/${zone}-disk.ext4"
+    done
+    rm -f "$tmpdisk" "$tmpcpio"
+}
 
-for zone_name in ${nonroot_zones[@]}; do
-    if [ -f "$BUILDROOT_DIR/rootfs_ramdisk_overlay/$TOOL_DIR/$zone_name.json" ]; then
-        cp "$BUILDROOT_DIR/rootfs_ramdisk_overlay/$TOOL_DIR/$zone_name.json" "deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/$zone_name.json"
+_disk_start=$(date +%s)
+printf "  ${CYAN}…${RST} nonroot disk images"
+build_nonroot_disk
+_disk_elapsed=$(( $(date +%s) - _disk_start ))
+printf "\r\033[K  ${GREEN}✓${RST} %ds nonroot disk images\n" "$_disk_elapsed"
+
+# ── Zone configs (.json) ─────────────────────────────────────────────
+
+for zone in $ZONE_NAMES; do
+    if [ -f "$OVERLAY_DIR/$TOOL_DIR/${zone}.json" ]; then
+        cp "$OVERLAY_DIR/$TOOL_DIR/${zone}.json" "deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/${zone}.json"
+        ok "${zone}.json"
     else
-        echo "Warning: $zone_name.json not found in $BUILDROOT_DIR/rootfs_ramdisk_overlay/$TOOL_DIR/"
+        warn "${zone}.json not found in overlay"
     fi
 done
 
-# create deploy's etc dir if not exists
-if [ ! -d "deploy/$DEPLOY_OVERLAY_ROOT/etc" ]; then
-    mkdir -p deploy/$DEPLOY_OVERLAY_ROOT/etc
-fi
+# ── Virtio config ────────────────────────────────────────────────────
 
-cp $BUILDROOT_DIR/rootfs_ramdisk_overlay/etc/profile deploy/$DEPLOY_OVERLAY_ROOT/etc/profile # update our modified profile when deploy to root linux
-cp $BUILDROOT_DIR/rootfs_ramdisk_overlay/etc/inittab deploy/$DEPLOY_OVERLAY_ROOT/etc/inittab # update our modified inittab when deploy to root linux
-
-if [ -f "$BUILDROOT_DIR/rootfs_ramdisk_overlay/$TOOL_DIR/virtio_cfg.json" ]; then
-    cp "$BUILDROOT_DIR/rootfs_ramdisk_overlay/$TOOL_DIR/virtio_cfg.json" "deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/virtio_cfg.json"
+if [ -f "$OVERLAY_DIR/$TOOL_DIR/virtio_cfg.json" ]; then
+    cp "$OVERLAY_DIR/$TOOL_DIR/virtio_cfg.json" "deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/"
+    ok "virtio_cfg.json"
 else
-    echo "Warning: virtio_cfg.json not found in $BUILDROOT_DIR/rootfs_ramdisk_overlay/$TOOL_DIR/"
+    warn "virtio_cfg.json not found"
 fi
 
-if [ -f "$BUILDROOT_DIR/rootfs_ramdisk_overlay/$TOOL_DIR/test.bin" ]; then
-    cp "$BUILDROOT_DIR/rootfs_ramdisk_overlay/$TOOL_DIR/test.bin" "deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/test.bin"
+# ── hvisor-tool binaries ─────────────────────────────────────────────
+
+cp "$OVERLAY_DIR"/$TOOL_DIR/hvisor* "deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/" 2>/dev/null || true
+ok "hvisor-tool binaries"
+
+# ── Scripts & configs ────────────────────────────────────────────────
+
+for f in install.sh daemon.sh start.sh pivot.sh eth_up.sh; do
+    [ -f "$OVERLAY_DIR/$f" ] && cp "$OVERLAY_DIR/$f" "deploy/$DEPLOY_OVERLAY_ROOT/"
+done
+ok "scripts (install, daemon, start, pivot, ...)"
+
+[ -f "$OVERLAY_DIR/etc/profile" ] && cp "$OVERLAY_DIR/etc/profile" "deploy/$DEPLOY_OVERLAY_ROOT/etc/"
+[ -f "$OVERLAY_DIR/etc/inittab" ] && cp "$OVERLAY_DIR/etc/inittab" "deploy/$DEPLOY_OVERLAY_ROOT/etc/"
+ok "etc/profile, etc/inittab"
+
+# ── Test binaries (optional) ─────────────────────────────────────────
+
+if [ -f "$OVERLAY_DIR/$TOOL_DIR/test.bin" ]; then
+    cp "$OVERLAY_DIR/$TOOL_DIR/test.bin" "deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/"
+    ok "test.bin"
+fi
+
+# ── Maintenance scripts ──────────────────────────────────────────────
+
+cp ./ssd_deploy* deploy/maintenance/ 2>/dev/null || true
+ok "maintenance scripts"
+
+# ── Summary ──────────────────────────────────────────────────────────
+
+echo ""
+echo -e "${CYAN}$(ruler)${RST}"
+echo -e "${GREEN}${BOLD}  deploy package ready ✓${RST}"
+echo ""
+
+# Show actual directory tree
+if command -v tree &>/dev/null; then
+    tree -C --dirsfirst -L 3 deploy/ | sed 's/^/  /'
 else
-    echo "Warning: test.bin not found in $BUILDROOT_DIR/rootfs_ramdisk_overlay/$TOOL_DIR/"
+    # Fallback: simple find-based tree
+    echo -e "  ${DIM}deploy/${RST}"
+    find deploy/ -maxdepth 3 | sort | while IFS= read -r f; do
+        [ "$f" = "deploy/" ] && continue
+        # Calculate depth for indentation
+        depth=$(echo "$f" | tr -cd '/' | wc -c)
+        indent=""
+        for ((i=1; i<depth; i++)); do indent="  │ $indent"; done
+        name=$(basename "$f")
+        if [ -d "$f" ]; then
+            echo -e "  ${indent}├── ${WHITE}${name}/${RST}"
+        else
+            size=$(ls -lh "$f" 2>/dev/null | awk '{print $5}')
+            echo -e "  ${indent}├── ${name} ${DIM}(${size})${RST}"
+        fi
+    done
 fi
 
-cp $BUILDROOT_DIR/rootfs_ramdisk_overlay/$TOOL_DIR/hvisor* deploy/$DEPLOY_OVERLAY_ROOT/$TOOL_DIR/
-cp $BUILDROOT_DIR/rootfs_ramdisk_overlay/install.sh deploy/$DEPLOY_OVERLAY_ROOT/
-cp $BUILDROOT_DIR/rootfs_ramdisk_overlay/daemon.sh deploy/$DEPLOY_OVERLAY_ROOT/
-cp $BUILDROOT_DIR/rootfs_ramdisk_overlay/start.sh deploy/$DEPLOY_OVERLAY_ROOT/
-
-cp ./ssd_deploy* deploy/maintenance/
-
-echo "Deployment completed successfully!" 
+total_size=$(du -sh deploy 2>/dev/null | cut -f1)
+echo ""
+echo -e "  ${DIM}total: ${total_size}${RST}"
+echo -e "${CYAN}$(ruler)${RST}"
+echo ""

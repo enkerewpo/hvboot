@@ -1,157 +1,270 @@
 #!/bin/bash
 
+# ── hvisor UEFI image builder + entry point validator (loongarch64) ──────────
+
+set -uo pipefail
+
+# ── Palette ──────────────────────────────────────────────────────────────────
+RST='\033[0m'
+BOLD='\033[1m'
+DIM='\033[2m'
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+WHITE='\033[1;37m'
+
+SYM_OK="✓"
+SYM_FAIL="✗"
+SYM_WARN="!"
+SYM_ARROW="→"
+
+term_width() { echo "${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}"; }
+ruler() { local w=$(term_width); printf '─%.0s' $(seq 1 $((w > 72 ? 72 : w))); }
+
+# ── Config ───────────────────────────────────────────────────────────────────
 cp configs/wheatfox_loongarch64_defconfig .config
 
-# Read paths from .config
 HVISOR_SRC_DIR=$(grep "^CONFIG_HVISOR_SRC_DIR=" .config | cut -d'"' -f2)
 HVISOR_LINUX_SRC=$(grep "^CONFIG_HVISOR_LA64_LINUX_DIR=" .config | cut -d'"' -f2)
 BUILDROOT_DIR=$(grep "^CONFIG_BUILDROOT_DIR=" .config | cut -d'"' -f2)
 HVISOR_TOOL_DIR=$(grep "^CONFIG_HVISOR_TOOL_DIR=" .config | cut -d'"' -f2)
-
-# Color definitions
-BOLD=$(tput bold)
-RESET=$(tput sgr0)
-GREEN=$(tput setaf 2)
-RED=$(tput setaf 1)
-YELLOW=$(tput setaf 3)
-BLUE=$(tput setaf 4)
-CYAN=$(tput setaf 6)
-
-# Formatting functions
-print_success() {
-    echo -e "${BOLD}${GREEN}✓ SUCCESS:${RESET} $1"
-}
-
-print_error() {
-    echo -e "${BOLD}${RED}✗ ERROR:${RESET} $1"
-}
-
-print_info() {
-    echo -e "${BOLD}${BLUE}ℹ INFO:${RESET} $1"
-}
-
-print_warning() {
-    echo -e "${BOLD}${YELLOW}⚠ WARNING:${RESET} $1"
-}
-
-# Check for jq dependency
-if ! command -v jq &>/dev/null; then
-    print_error "jq is not installed. Please install it by 'sudo apt install jq'"
-    exit 1
-fi
-
-if [ ! -d "$HVISOR_LINUX_SRC" ]; then
-    print_error "HVISOR_LINUX_SRC directory not found: $HVISOR_LINUX_SRC"
-    exit 1
-fi
-
-if [ ! -d "$BUILDROOT_DIR" ]; then
-    print_error "BUILDROOT_DIR directory not found: $BUILDROOT_DIR"
-    exit 1
-fi
-
-if [ ! -d "$HVISOR_SRC_DIR" ]; then
-    print_error "HVISOR_SRC_DIR directory not found: $HVISOR_SRC_DIR"
-    exit 1
-fi
-
-# first check whether the .config exists
-if [ ! -f ".config" ]; then
-    print_error ".config not found, please run 'make menuconfig' to generate it"
-    exit 1
-fi
-
-# then check whether the .config is correct
-# check whether the ARCH is loongarch64
-if [ "$(grep "^CONFIG_TARGET_ARCH_LOONGARCH64=" .config)" != "CONFIG_TARGET_ARCH_LOONGARCH64=y" ]; then
-    print_error "ARCH is not loongarch64, please check the .config"
-    exit 1
-fi
-
-ARCH=loongarch64 BOARD=ls3a5000 ./make_image
-# Check for zones configuration file
 ZONES_CONFIG="zones.json"
-if [ ! -f "$ZONES_CONFIG" ]; then
-    print_error "zones.json not found"
-    print_error "Please create zones.json with format:"
-    print_error "{"
-    print_error "  \"nonroot\": ["
-    print_error "    {"
-    print_error "      \"name\": \"linux1\","
-    print_error "      \"load_addr\": \"0x90000000c0200000\""
-    print_error "    }"
-    print_error "  ]"
-    print_error "}"
-    exit 1
+
+for d in "$HVISOR_SRC_DIR" "$HVISOR_LINUX_SRC" "$BUILDROOT_DIR"; do
+  [ -d "$d" ] || { echo -e "  ${RED}${SYM_FAIL}${RST} directory not found: $d"; exit 1; }
+done
+[ -f "$ZONES_CONFIG" ] || { echo -e "  ${RED}${SYM_FAIL}${RST} zones.json not found"; exit 1; }
+
+if ! command -v jq &>/dev/null; then
+  echo -e "  ${RED}${SYM_FAIL}${RST} jq not installed"; exit 1
 fi
 
-# CHOSEN=$(cat "$HVISOR_LINUX_SRC/chosen")
-CHOSEN_ROOT=$(cat "$HVISOR_LINUX_SRC/chosen_root")
-CHOSEN_NONROOT=$(cat "$HVISOR_LINUX_SRC/chosen_nonroot")
+CHOSEN_ROOT=$(cat "$HVISOR_LINUX_SRC/chosen_root" 2>/dev/null)
+CHOSEN_NONROOT=$(cat "$HVISOR_LINUX_SRC/chosen_nonroot" 2>/dev/null)
+BOARD_RS="${HVISOR_SRC_DIR}/platform/loongarch64/ls3a5000/board.rs"
 
-echo -e "${BOLD}${CYAN}=== System Information ===${RESET}"
-echo -e "${BOLD} CHOSEN_ROOT:${RESET} $CHOSEN_ROOT"
-echo -e "${BOLD} CHOSEN_NONROOT:${RESET} $CHOSEN_NONROOT"
-echo -e "${BOLD}${CYAN} ROOT LINUX:${RESET} $(cat ${HVISOR_LINUX_SRC}/target/root/vmlinux.readelf.txt | grep "Entry")"
+echo ""
+echo -e "${CYAN}$(ruler)${RST}"
+echo -e "${CYAN}${BOLD}  hvisor UEFI image${RST}  ${DIM}loongarch64 / ls3a5000${RST}"
+echo -e "${CYAN}$(ruler)${RST}"
+echo ""
 
-# dump ROOT_ZONE_ENTRY from HVISOR_SRC_DIR/platform/loongarch64/ls3a5000/board.rs
-echo -e "${BOLD}${CYAN} ROOT_ZONE_ENTRY:${RESET} $(cat ${HVISOR_SRC_DIR}/platform/loongarch64/ls3a5000/board.rs | grep "ROOT_ZONE_ENTRY")"
+# ═══════════════════════════════════════════════════════════════════════════════
+# PHASE 1: Build UEFI EFI image
+# ═══════════════════════════════════════════════════════════════════════════════
 
-# Function to check entry points for a specific zone
-check_zone_entry_point() {
-    local zone_name=$1
-    local load_addr=$2
-    local error=0
+# Spinner for UEFI build (same style as build_world.sh)
+spin_chars='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 
-    echo -e "\n${BOLD}${CYAN}=== Checking Entry Point for Zone: $zone_name ===${RESET}"
+build_efi() {
+  local step_start=$(date +%s)
+  local desc="UEFI boot image"
+  local tmpline=$(mktemp)
 
-    # Check readelf output from linux build
-    local linux_entry=$(cat "${HVISOR_LINUX_SRC}/target/nonroot-${zone_name}/vmlinux.readelf.txt" | grep "Entry" | awk '{print $NF}')
+  (
+    local idx=0
+    while [ -f "$tmpline" ]; do
+      local now=$(date +%s)
+      local elapsed=$((now - step_start))
+      local c="${spin_chars:$((idx % ${#spin_chars})):1}"
+      idx=$((idx + 1))
+      local tail=$(cat "$tmpline" 2>/dev/null | tail -1)
+      local w=$(term_width)
 
-    # Check json file in buildroot
-    local json_entry=$(cat "${BUILDROOT_DIR}/rootfs_ramdisk_overlay/tool/${zone_name}.json" | grep "entry_point" | awk '{print $NF}' | tr -d '",')
+      # Strip ANSI and truncate
+      local prefix_len=30
+      local avail=$((w - prefix_len))
+      if [ -n "$tail" ] && [ "$avail" -gt 10 ]; then
+        [ "${#tail}" -gt "$avail" ] && tail="${tail:0:$((avail-1))}…"
+        printf "\r\033[K  ${CYAN}%s${RST} ${BLUE}%ds${RST} %s ${DIM}%s${RST}" \
+          "$c" "$elapsed" "$desc" "$tail"
+      else
+        printf "\r\033[K  ${CYAN}%s${RST} ${BLUE}%ds${RST} %s" "$c" "$elapsed" "$desc"
+      fi
+      sleep 0.08
+    done
+  ) &
+  local spin_pid=$!
 
-    if [ "$linux_entry" != "$json_entry" ]; then
-        print_error "Entry point mismatch for $zone_name:"
-        echo -e "  ${BOLD}Linux ELF:${RESET} $linux_entry"
-        echo -e "  ${BOLD}JSON:${RESET}      $json_entry"
-        error=1
-    else
-        print_info "Entry point for $zone_name matches: $linux_entry"
-    fi
+  local exit_code=0
+  ARCH=loongarch64 BOARD=ls3a5000 ./make_image 2>&1 | while IFS= read -r line; do
+    # Clean up for display
+    local clean=$(echo "$line" | tr -d '\r' | tr -s '[:space:]' ' ' | sed 's/^ //')
+    [ -n "$clean" ] && echo "$clean" > "$tmpline"
+  done
+  exit_code=${PIPESTATUS[0]}
 
-    return $error
+  rm -f "$tmpline"
+  kill $spin_pid 2>/dev/null; wait $spin_pid 2>/dev/null
+
+  local step_end=$(date +%s)
+  local elapsed=$((step_end - step_start))
+
+  EFI_FILE="BOOTLOONGARCH64.EFI"
+  if [ -f "$EFI_FILE" ]; then
+    local efi_size=$(ls -lh "$EFI_FILE" | awk '{print $5}')
+    printf "\r\033[K  ${GREEN}${SYM_OK}${RST} ${BLUE}%ds${RST} ${WHITE}%s${RST} ${DIM}(%s)${RST}\n" \
+      "$elapsed" "$EFI_FILE" "$efi_size"
+  else
+    printf "\r\033[K  ${RED}${SYM_FAIL}${RST} ${BLUE}%ds${RST} %s ${RED}build failed${RST}\n" \
+      "$elapsed" "$desc"
+    exit 1
+  fi
 }
 
-# Read and check each zone from zones.json
-echo -e "\n${BOLD}${CYAN}=== Checking Zone Entry Points ===${RESET}"
-ERROR=0
+build_efi
 
-# Check root zone entry point
-ROOT_LINUX_ENTRY=$(cat ${HVISOR_LINUX_SRC}/target/root/vmlinux.readelf.txt | grep "Entry" | awk '{print $NF}')
-ROOT_ZONE_ENTRY=$(cat ${HVISOR_SRC_DIR}/platform/loongarch64/ls3a5000/board.rs | grep "ROOT_ZONE_ENTRY" | awk '{print $NF}' | tr -d ';')
+# ═══════════════════════════════════════════════════════════════════════════════
+# PHASE 2: Validate entry points
+# ═══════════════════════════════════════════════════════════════════════════════
 
-if [ "$ROOT_LINUX_ENTRY" != "$ROOT_ZONE_ENTRY" ]; then
-    print_error "Root Linux entry point mismatch:"
-    echo -e "  ${BOLD}Root Linux:${RESET}    $ROOT_LINUX_ENTRY"
-    echo -e "  ${BOLD}Root Zone:${RESET}     $ROOT_ZONE_ENTRY"
-    ERROR=1
+echo ""
+echo -e "${CYAN}$(ruler)${RST}"
+echo -e "${CYAN}${BOLD}  entry point validation${RST}"
+echo -e "${CYAN}$(ruler)${RST}"
+echo ""
+
+ERRORS=0
+FIXES=0
+
+# ── Helper: compare two hex values, auto-fix on mismatch ─────────────────────
+check_entry() {
+  local label="$1"
+  local actual="$2"
+  local expected="$3"
+  local src_file="$4"
+  local src_field="$5"
+
+  # Normalize: lowercase, strip leading zeros after 0x
+  local a=$(echo "$actual" | tr '[:upper:]' '[:lower:]' | sed 's/^0x0*/0x/')
+  local e=$(echo "$expected" | tr '[:upper:]' '[:lower:]' | sed 's/^0x0*/0x/')
+
+  if [ "$a" = "$e" ]; then
+    printf "  ${GREEN}${SYM_OK}${RST}  %-22b ${DIM}%s${RST}\n" "${label}" "$actual"
+    return
+  fi
+
+  printf "  ${RED}${SYM_FAIL}${RST}  %-22b\n" "${label}"
+  echo -e "       ${DIM}ELF entry${RST}   ${GREEN}${actual}${RST}"
+  echo -e "       ${DIM}config has${RST}  ${RED}${expected}${RST}  ${DIM}(${src_file##*/} :: ${src_field})${RST}"
+
+  # Ask user whether to auto-fix
+  printf "       ${YELLOW}auto-fix?${RST} [Y/n] "
+  read -r ans </dev/tty
+  case "$ans" in
+    n|N)
+      echo -e "       ${DIM}skipped${RST}"
+      ERRORS=$((ERRORS + 1))
+      echo ""
+      return
+      ;;
+  esac
+
+  # Perform the fix based on file type
+  local filename="${src_file##*/}"
+  case "$filename" in
+    *.rs)
+      # Rust source (board.rs): replace the hex value on the line containing src_field
+      sed -i "s|\(${src_field}.*: u64 = \)0x[0-9a-fA-F]*;|\1${actual};|" "$src_file"
+      echo -e "       ${GREEN}${SYM_OK}${RST} updated ${WHITE}${src_field}${RST} = ${GREEN}${actual}${RST} in ${DIM}${src_file##*/}${RST}"
+      FIXES=$((FIXES + 1))
+      ;;
+    *.json)
+      # Zone JSON: update entry_point or kernel_entry_point field
+      if command -v jq &>/dev/null; then
+        # Try kernel_entry_point first, fall back to entry_point
+        if jq -e '.kernel_entry_point' "$src_file" &>/dev/null; then
+          jq --arg v "$actual" '.kernel_entry_point = $v' "$src_file" > "${src_file}.tmp" && mv "${src_file}.tmp" "$src_file"
+        else
+          jq --arg v "$actual" '.entry_point = $v' "$src_file" > "${src_file}.tmp" && mv "${src_file}.tmp" "$src_file"
+        fi
+      else
+        # Fallback: sed
+        sed -i "s|\"entry_point\":\s*\"[^\"]*\"|\"entry_point\": \"${actual}\"|" "$src_file"
+        sed -i "s|\"kernel_entry_point\":\s*\"[^\"]*\"|\"kernel_entry_point\": \"${actual}\"|" "$src_file"
+      fi
+      echo -e "       ${GREEN}${SYM_OK}${RST} updated ${WHITE}${src_field}${RST} = ${GREEN}${actual}${RST} in ${DIM}${src_file##*/}${RST}"
+      FIXES=$((FIXES + 1))
+      ;;
+    *)
+      echo -e "       ${YELLOW}${SYM_WARN}${RST} don't know how to auto-fix ${filename}, please edit manually"
+      ERRORS=$((ERRORS + 1))
+      ;;
+  esac
+  echo ""
+}
+
+# ── Root zone ────────────────────────────────────────────────────────────────
+ROOT_READELF="${HVISOR_LINUX_SRC}/target/root/vmlinux.readelf.txt"
+if [ -f "$ROOT_READELF" ]; then
+  ROOT_ELF_ENTRY=$(grep "Entry" "$ROOT_READELF" | awk '{print $NF}')
+  ROOT_CFG_ENTRY=$(grep "ROOT_ZONE_ENTRY" "$BOARD_RS" | head -1 | grep -oP '0x[0-9a-fA-F]+')
+
+  check_entry \
+    "${WHITE}root${RST} kernel" \
+    "$ROOT_ELF_ENTRY" \
+    "$ROOT_CFG_ENTRY" \
+    "$BOARD_RS" \
+    "ROOT_ZONE_ENTRY"
 else
-    print_success "Root zone entry point matches correctly!"
+  echo -e "  ${YELLOW}${SYM_WARN}${RST}  root     ${DIM}readelf not found (not built yet?)${RST}"
 fi
 
-# Check nonroot zones from zones.json
+# ── Nonroot zones ────────────────────────────────────────────────────────────
 jq -r '.nonroot[] | "\(.name) \(.load_addr)"' "$ZONES_CONFIG" | while read -r zone_name load_addr; do
-    # Skip empty lines
-    [[ -z "$zone_name" || -z "$load_addr" ]] && continue
+  [ -z "$zone_name" ] && continue
 
-    if ! check_zone_entry_point "$zone_name" "$load_addr"; then
-        ERROR=1
+  ZONE_READELF="${HVISOR_LINUX_SRC}/target/nonroot-${zone_name}/vmlinux.readelf.txt"
+  ZONE_JSON="${BUILDROOT_DIR}/board/loongson/ls3a5000/rootfs_ramdisk_overlay/tool/${zone_name}.json"
+
+  if [ ! -f "$ZONE_READELF" ]; then
+    echo -e "  ${YELLOW}${SYM_WARN}${RST}  ${zone_name}  ${DIM}readelf not found${RST}"
+    continue
+  fi
+
+  ZONE_ELF_ENTRY=$(grep "Entry" "$ZONE_READELF" | awk '{print $NF}')
+
+  if [ -f "$ZONE_JSON" ]; then
+    ZONE_JSON_ENTRY=$(jq -r '.kernel_entry_point // .entry_point // empty' "$ZONE_JSON" 2>/dev/null)
+    if [ -z "$ZONE_JSON_ENTRY" ]; then
+      ZONE_JSON_ENTRY=$(grep -oP '"entry_point"\s*:\s*"\K[^"]+' "$ZONE_JSON" 2>/dev/null || echo "")
     fi
+
+    if [ -n "$ZONE_JSON_ENTRY" ]; then
+      check_entry \
+        "${WHITE}${zone_name}${RST} kernel" \
+        "$ZONE_ELF_ENTRY" \
+        "$ZONE_JSON_ENTRY" \
+        "$ZONE_JSON" \
+        "kernel_entry_point"
+    else
+      echo -e "  ${YELLOW}${SYM_WARN}${RST}  ${zone_name}  ${DIM}no entry_point field in ${ZONE_JSON##*/}${RST}"
+    fi
+  else
+    echo -e "  ${YELLOW}${SYM_WARN}${RST}  ${zone_name}  ${DIM}${ZONE_JSON##*/} not found${RST}"
+  fi
 done
 
-if [ $ERROR -eq 0 ]; then
-    print_success "All entry points match correctly!"
+# ── Summary ──────────────────────────────────────────────────────────────────
+echo ""
+echo -e "${CYAN}$(ruler)${RST}"
+if [ "$ERRORS" -eq 0 ] && [ "$FIXES" -eq 0 ]; then
+  echo -e "${GREEN}${BOLD}  all entry points valid ${SYM_OK}${RST}"
+elif [ "$ERRORS" -eq 0 ] && [ "$FIXES" -gt 0 ]; then
+  echo -e "${GREEN}${BOLD}  all entry points fixed ${SYM_OK}${RST} ${DIM}(${FIXES} auto-fixed)${RST}"
+  echo -e "  ${YELLOW}${SYM_WARN}${RST} ${DIM}board.rs changed — rebuild with:${RST} ${WHITE}./make_loongarch64${RST}"
+else
+  echo -e "${RED}${BOLD}  ${ERRORS} entry point mismatch(es) remaining${RST}"
 fi
 
-echo -e "\n${BOLD}${GREEN}✓ Script completed successfully${RESET}"
+echo ""
+echo -e "  ${DIM}kernel versions${RST}"
+echo -e "    root:    ${WHITE}${CHOSEN_ROOT}${RST}"
+echo -e "    nonroot: ${WHITE}${CHOSEN_NONROOT}${RST}"
+echo ""
+echo -e "  ${DIM}artifacts${RST}"
+echo -e "    ${WHITE}${EFI_FILE}${RST}  ${SYM_ARROW}  copy to USB EFI/BOOT/"
+echo -e "${CYAN}$(ruler)${RST}"
+echo ""

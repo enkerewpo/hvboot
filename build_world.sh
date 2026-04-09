@@ -1,287 +1,388 @@
 #!/bin/bash
 
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║  hvisor build_world — unified build orchestrator                           ║
+# ║  https://github.com/syswonder/hvisor                                       ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+
+set -uo pipefail
+# Note: not using set -e — we handle errors per-step and show a summary
+
+# ── Acquire sudo upfront ────────────────────────────────────────────────────
+# Some build steps (nonroot rootfs) need sudo. Ask once here so the password
+# prompt doesn't get swallowed by the spinner.
+if ! sudo -n true 2>/dev/null; then
+    echo -e "\033[1;33m⚡\033[0m sudo required for build steps (nonroot rootfs, etc.)"
+    sudo -v || { echo "sudo auth failed"; exit 1; }
+fi
+# Keep sudo alive in background for the duration of the build
+(while true; do sudo -n true; sleep 50; done) &
+SUDO_KEEPER_PID=$!
+trap "kill $SUDO_KEEPER_PID 2>/dev/null" EXIT
+
+# ── Palette ──────────────────────────────────────────────────────────────────
+RST='\033[0m'
+BOLD='\033[1m'
+DIM='\033[2m'
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
+MAGENTA='\033[0;35m'
 CYAN='\033[0;36m'
-BOLD='\033[1m'
-NC='\033[0m' # No Color
+WHITE='\033[1;37m'
+BG_RED='\033[41m'
 
-# Check for jq dependency
-if ! command -v jq &> /dev/null; then
-    echo -e "${YELLOW}jq is not installed. Installing...${NC}"
-    if command -v apt-get &> /dev/null; then
-        sudo apt-get update && sudo apt-get install -y jq
-    elif command -v yum &> /dev/null; then
-        sudo yum install -y jq
-    elif command -v pacman &> /dev/null; then
-        sudo pacman -Sy jq
-    else
-        echo -e "${RED}Could not install jq. Please install it manually.${NC}"
-        exit 1
-    fi
+# ── Symbols ──────────────────────────────────────────────────────────────────
+SYM_RUNNING="›"
+SYM_OK="✓"
+SYM_FAIL="✗"
+SYM_SKIP="–"
+SYM_ARROW="→"
+SYM_BULLET="•"
+
+# ── Dependencies ─────────────────────────────────────────────────────────────
+if ! command -v jq &>/dev/null; then
+  echo -e "${YELLOW}jq not found, installing…${RST}"
+  sudo apt-get -qq update && sudo apt-get -qq install -y jq
 fi
 
-# Additional colors for better visual hierarchy
-DIM='\033[2m'
-MAGENTA='\033[0;35m'
-LIGHT_BLUE='\033[1;34m'
+# ── Config ───────────────────────────────────────────────────────────────────
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_DIR="${SCRIPT_DIR}/logs"
+mkdir -p "$LOG_DIR"
+CURRENT_LOG="${LOG_DIR}/build_$(date +%Y%m%d_%H%M%S).log"
+BUILD_START=$(date +%s)
 
-# Function to format elapsed time
-format_elapsed_time() {
-  local minutes="$1"
-  local seconds="$2"
-  if [ "$minutes" -gt 0 ]; then
-    echo -n "${minutes}m${seconds}s"
+[ -f "$SCRIPT_DIR/.config" ] || { echo -e "${RED}error:${RST} .config not found"; exit 1; }
+
+ZONES_CONFIG="$SCRIPT_DIR/zones.json"
+[ -f "$ZONES_CONFIG" ] || { echo -e "${RED}error:${RST} zones.json not found"; exit 1; }
+
+HVISOR_SRC_DIR=$(realpath "$(grep "^CONFIG_HVISOR_SRC_DIR=" "$SCRIPT_DIR/.config" | cut -d'"' -f2)")
+HVISOR_LA64_LINUX_DIR=$(realpath "$(grep "^CONFIG_HVISOR_LA64_LINUX_DIR=" "$SCRIPT_DIR/.config" | cut -d'"' -f2)")
+BUILDROOT_DIR=$(realpath "$(grep "^CONFIG_BUILDROOT_DIR=" "$SCRIPT_DIR/.config" | cut -d'"' -f2)")
+HVISOR_TOOL_DIR=$(realpath "$(grep "^CONFIG_HVISOR_TOOL_DIR=" "$SCRIPT_DIR/.config" | cut -d'"' -f2)")
+HVISOR_LA64_LINUX_DIR_FULL_PATH="$HVISOR_LA64_LINUX_DIR"
+
+for d in "$HVISOR_SRC_DIR" "$HVISOR_LA64_LINUX_DIR" "$BUILDROOT_DIR" "$HVISOR_TOOL_DIR"; do
+  [ -d "$d" ] || { echo -e "${RED}error:${RST} directory not found: $d"; exit 1; }
+done
+
+CHOSEN_ROOT=$(cat "$HVISOR_LA64_LINUX_DIR_FULL_PATH/chosen_root" 2>/dev/null)
+CHOSEN_NONROOT=$(cat "$HVISOR_LA64_LINUX_DIR_FULL_PATH/chosen_nonroot" 2>/dev/null)
+[ -n "$CHOSEN_ROOT" ] || { echo -e "${RED}error:${RST} chosen_root not set"; exit 1; }
+
+NUM_ZONES=$(jq '.nonroot | length' "$ZONES_CONFIG")
+TOTAL_STEPS=$((6 + NUM_ZONES))
+CURRENT_STEP=0
+FAILED=0
+STEP_TIMES=()
+STEP_NAMES=()
+STEP_RESULTS=()
+
+unset LD_LIBRARY_PATH 2>/dev/null || true
+
+# ── Pretty-print helpers ─────────────────────────────────────────────────────
+
+term_width() { echo "${COLUMNS:-$(tput cols 2>/dev/null || echo 100)}"; }
+
+fmt_time() {
+  local s=$1
+  if [ "$s" -ge 60 ]; then
+    printf "%dm%02ds" $((s / 60)) $((s % 60))
   else
-    echo -n "${seconds}s"
+    printf "%ds" "$s"
   fi
 }
 
-# Function to update status line
-update_status() {
-  local status="$1"
-  local line="$2"
-  local minutes="$3"
-  local seconds="$4"
-  local elapsed_time=$(format_elapsed_time "$minutes" "$seconds")
-  # Clear current line and print status with optional line
-  if [ -n "$line" ]; then
-    # Only style the dot and status, keep the line output plain
-    echo -ne "\r\033[K${LIGHT_BLUE}•${NC} ${DIM}${CURRENT_STEP}/${TOTAL_STEPS}${NC} ${MAGENTA}${elapsed_time}${NC} ${BOLD}${status}${NC} ${DIM}::${NC} ${line}"
-  else
-    echo -ne "\r\033[K${LIGHT_BLUE}•${NC} ${DIM}${CURRENT_STEP}/${TOTAL_STEPS}${NC} ${MAGENTA}${elapsed_time}${NC} ${BOLD}${status}${NC}"
-  fi
+# Header block
+print_header() {
+  local w=$(term_width)
+  local line=$(printf '─%.0s' $(seq 1 $((w > 72 ? 72 : w))))
+  echo ""
+  echo -e "${CYAN}${line}${RST}"
+  echo -e "${CYAN}${BOLD}  hvisor build-world${RST}"
+  echo -e "${DIM}  $(date '+%Y-%m-%d %H:%M:%S')  •  $(hostname)  •  zones: ${NUM_ZONES}${RST}"
+  echo -e "${CYAN}${line}${RST}"
+  echo ""
 }
 
-# Function to run command with logging
+# Running line: spinner + step counter + elapsed + description + live output
 run_command() {
   local cmd="$1"
-  local status="$2"
+  local desc="$2"
   local log_file="$3"
 
-  # Start with empty status
-  update_status "$status" "" "0" "0"
+  CURRENT_STEP=$((CURRENT_STEP + 1))
+  local step_start=$(date +%s)
 
-  # Create log file if it doesn't exist
-  touch "$log_file" 2>/dev/null || {
-    print_error "Failed to create log file at $log_file"
-    return 1
-  }
+  # Spinner characters
+  local spin_chars='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+  local spin_idx=0
 
-  # Create a named pipe for command output
+  touch "$log_file" 2>/dev/null
+
   local pipe=$(mktemp -u)
   mkfifo "$pipe"
 
-  # Record start time
-  local start_time=$(date +%s)
+  local last_line=""
 
-  # Start a background process to read from the pipe and update status
+  # Background reader
   (
     while IFS= read -r line; do
-      # Write to log file
-      echo "$line" >>"$log_file"
-      # Calculate elapsed time
-      local current_time=$(date +%s)
-      local elapsed=$((current_time - start_time))
-      local minutes=$((elapsed / 60))
-      local seconds=$((elapsed % 60))
-      # Update status with latest line and elapsed time
-      update_status "$status" "$line" "$minutes" "$seconds"
-    done <"$pipe"
+      echo "$line" >> "$log_file"
+      [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+      local clean=$(echo "$line" | tr -d '\r' | tr -s '[:space:]' ' ' | sed 's/^ //')
+      [ -n "$clean" ] && echo "$clean" > "${pipe}.lastline" 2>/dev/null
+    done < "$pipe"
   ) &
   local reader_pid=$!
 
-  # Run the command, redirecting output to the pipe
-  if eval "$cmd" >"$pipe" 2>&1; then
-    # Clean up
-    rm -f "$pipe"
-    wait $reader_pid 2>/dev/null
+  # Spinner loop in background
+  touch "${pipe}.lastline"
+  (
+    while kill -0 $$ 2>/dev/null && [ -e "$pipe" ]; do
+      local now=$(date +%s)
+      local elapsed=$((now - step_start))
+      local c="${spin_chars:$((spin_idx % ${#spin_chars})):1}"
+      spin_idx=$((spin_idx + 1))
+      local tail_line=$(cat "${pipe}.lastline" 2>/dev/null || echo "")
 
-    # Calculate final elapsed time
-    local end_time=$(date +%s)
-    local total_elapsed=$((end_time - start_time))
-    local total_minutes=$((total_elapsed / 60))
-    local total_seconds=$((total_elapsed % 60))
-    local total_time=$(format_elapsed_time "$total_minutes" "$total_seconds")
+      local w=$(term_width)
+      local prefix="  ${c} [${CURRENT_STEP}/${TOTAL_STEPS}] $(fmt_time $elapsed) ${desc}"
+      # Strip ANSI for length calculation
+      local prefix_plain=$(echo -e "$prefix" | sed 's/\x1b\[[0-9;]*m//g')
+      local avail=$((w - ${#prefix_plain} - 4))
 
-    print_success "$status [${total_time}]"
+      if [ -n "$tail_line" ] && [ "$avail" -gt 10 ]; then
+        if [ "${#tail_line}" -gt "$avail" ]; then
+          tail_line="${tail_line:0:$((avail-1))}…"
+        fi
+        printf "\r\033[K  ${MAGENTA}${c}${RST} ${DIM}[${CURRENT_STEP}/${TOTAL_STEPS}]${RST} ${BLUE}%s${RST} %b ${DIM}%s${RST}" \
+          "$(fmt_time $elapsed)" "$desc" "$tail_line"
+      else
+        printf "\r\033[K  ${MAGENTA}${c}${RST} ${DIM}[${CURRENT_STEP}/${TOTAL_STEPS}]${RST} ${BLUE}%s${RST} %b" \
+          "$(fmt_time $elapsed)" "$desc"
+      fi
+      sleep 0.08
+    done
+  ) &
+  local spinner_pid=$!
+
+  # Execute
+  local exit_code=0
+  if eval "$cmd" > "$pipe" 2>&1; then
+    exit_code=0
+  else
+    exit_code=$?
+  fi
+
+  # Cleanup
+  rm -f "$pipe" "${pipe}.lastline"
+  wait $reader_pid 2>/dev/null
+  kill $spinner_pid 2>/dev/null; wait $spinner_pid 2>/dev/null
+
+  local step_end=$(date +%s)
+  local step_elapsed=$((step_end - step_start))
+
+  STEP_NAMES+=("$desc")
+  STEP_TIMES+=("$step_elapsed")
+
+  if [ "$exit_code" -eq 0 ]; then
+    printf "\r\033[K  ${GREEN}${SYM_OK}${RST} ${DIM}[${CURRENT_STEP}/${TOTAL_STEPS}]${RST} ${BLUE}%s${RST} %b\n" \
+      "$(fmt_time $step_elapsed)" "$desc"
+    STEP_RESULTS+=("ok")
     return 0
   else
-    # Clean up
-    rm -f "$pipe"
-    wait $reader_pid 2>/dev/null
-
-    # Calculate final elapsed time
-    local end_time=$(date +%s)
-    local total_elapsed=$((end_time - start_time))
-    local total_minutes=$((total_elapsed / 60))
-    local total_seconds=$((total_elapsed % 60))
-    local total_time=$(format_elapsed_time "$total_minutes" "$total_seconds")
-
-    # On error, show last few lines of log
-    echo -e "\n${RED}error:${NC} ${status} failed [${total_time}]"
-    if [ -f "$log_file" ]; then
-      tail -n 5 "$log_file" | while read -r line; do
-        echo -e "  ${line}"
-      done
-    else
-      echo -e "  log file not available"
-    fi
+    printf "\r\033[K  ${RED}${SYM_FAIL}${RST} ${DIM}[${CURRENT_STEP}/${TOTAL_STEPS}]${RST} ${BLUE}%s${RST} %b\n" \
+      "$(fmt_time $step_elapsed)" "$desc"
+    # Show last 5 lines of output for diagnosis
+    echo ""
+    echo -e "  ${RED}${BOLD}error output:${RST}"
+    tail -n 5 "$log_file" 2>/dev/null | while IFS= read -r l; do
+      echo -e "  ${DIM}│${RST} $l"
+    done
+    echo ""
+    STEP_RESULTS+=("fail")
+    FAILED=1
     return 1
   fi
 }
 
-print_section() {
-  local title="$1"
-  local step="$2"
-  local total="$3"
-  echo -ne "${LIGHT_BLUE}==>${NC}${BOLD} ${title}${NC} ${DIM}[${step}/${total}]${NC}"
+# Skip line (for incremental builds)
+print_skip() {
+  local desc="$1"
+  CURRENT_STEP=$((CURRENT_STEP + 1))
+  printf "  ${YELLOW}${SYM_SKIP}${RST} ${DIM}[${CURRENT_STEP}/${TOTAL_STEPS}]${RST} ${DIM}skip${RST}   %b ${DIM}(cached)${RST}\n" "$desc"
+  STEP_NAMES+=("$desc")
+  STEP_TIMES+=(0)
+  STEP_RESULTS+=("skip")
 }
 
-print_success() {
-  local status="$1"
-  echo -e "${GREEN} ✓${NC}"
-}
+# Summary footer
+print_summary() {
+  local build_end=$(date +%s)
+  local total=$((build_end - BUILD_START))
+  local w=$(term_width)
+  local line=$(printf '─%.0s' $(seq 1 $((w > 72 ? 72 : w))))
 
-print_error() {
-  echo -e "${RED} ✗${NC} ${1}"
-}
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-# Logging system
-LOG_DIR="${SCRIPT_DIR}/logs"
-mkdir -p "$LOG_DIR" 2>/dev/null || {
-  print_error "Failed to create log directory at $LOG_DIR"
-  exit 1
-}
-CURRENT_LOG="${LOG_DIR}/build_$(date +%Y%m%d_%H%M%S).log"
-
-if [ ! -f "$SCRIPT_DIR/.config" ]; then
-  print_error ".config file not found in $SCRIPT_DIR"
-  exit 1
-fi
-
-# Check for zones configuration file
-ZONES_CONFIG="$SCRIPT_DIR/zones.json"
-if [ ! -f "$ZONES_CONFIG" ]; then
-  print_error "zones.json not found in $SCRIPT_DIR"
-  print_error "Please create zones.json with format:"
-  print_error "{"
-  print_error "  \"nonroot\": ["
-  print_error "    {"
-  print_error "      \"name\": \"linux1\","
-  print_error "      \"load_addr\": \"0x90000000c0200000\""
-  print_error "    }"
-  print_error "  ]"
-  print_error "}"
-  exit 1
-fi
-
-HVISOR_SRC_DIR=$(grep "^CONFIG_HVISOR_SRC_DIR=" "$SCRIPT_DIR/.config" | cut -d'"' -f2)
-HVISOR_LA64_LINUX_DIR=$(grep "^CONFIG_HVISOR_LA64_LINUX_DIR=" "$SCRIPT_DIR/.config" | cut -d'"' -f2)
-BUILDROOT_DIR=$(grep "^CONFIG_BUILDROOT_DIR=" "$SCRIPT_DIR/.config" | cut -d'"' -f2)
-HVISOR_TOOL_DIR=$(grep "^CONFIG_HVISOR_TOOL_DIR=" "$SCRIPT_DIR/.config" | cut -d'"' -f2)
-
-HVISOR_SRC_DIR=$(realpath "$HVISOR_SRC_DIR")
-HVISOR_LA64_LINUX_DIR=$(realpath "$HVISOR_LA64_LINUX_DIR")
-BUILDROOT_DIR=$(realpath "$BUILDROOT_DIR")
-HVISOR_TOOL_DIR=$(realpath "$HVISOR_TOOL_DIR")
-
-for dir in "$HVISOR_SRC_DIR" "$HVISOR_LA64_LINUX_DIR" "$BUILDROOT_DIR" "$HVISOR_TOOL_DIR"; do
-  if [ ! -d "$dir" ]; then
-    print_error "Directory not found: $dir"
-    exit 1
+  echo ""
+  echo -e "${CYAN}${line}${RST}"
+  if [ "$FAILED" -eq 0 ]; then
+    echo -e "${GREEN}${BOLD}  build completed${RST} in $(fmt_time $total)"
+  else
+    echo -e "${RED}${BOLD}  build failed${RST} after $(fmt_time $total)"
   fi
-done
+  echo ""
 
-HVISOR_LA64_LINUX_DIR_FULL_PATH="$HVISOR_LA64_LINUX_DIR"
+  # Timing breakdown
+  for i in "${!STEP_NAMES[@]}"; do
+    local result="${STEP_RESULTS[$i]}"
+    local t="${STEP_TIMES[$i]}"
+    local name="${STEP_NAMES[$i]}"
+    # strip ANSI from name for clean display
+    local name_plain=$(echo -e "$name" | sed 's/\x1b\[[0-9;]*m//g')
+    local icon="${GREEN}${SYM_OK}${RST}"
+    [ "$result" = "fail" ] && icon="${RED}${SYM_FAIL}${RST}"
+    [ "$result" = "skip" ] && icon="${YELLOW}${SYM_SKIP}${RST}"
+    printf "  %b %-6s %s\n" "$icon" "$(fmt_time $t)" "$name_plain"
+  done
 
-if [ ! -f "$HVISOR_LA64_LINUX_DIR_FULL_PATH/chosen_root" ]; then
-  print_error "CHOSEN_ROOT file not found at $HVISOR_LA64_LINUX_DIR_FULL_PATH/chosen_root"
-  exit 1
-fi
+  echo ""
+  echo -e "  ${DIM}log${RST}    $CURRENT_LOG"
+  echo -e "  ${DIM}report${RST} $BUILD_REPORT"
+  echo -e "${CYAN}${line}${RST}"
+  echo ""
+}
 
-CHOSEN_ROOT=$(cat "$HVISOR_LA64_LINUX_DIR_FULL_PATH/chosen_root")
-if [ -z "$CHOSEN_ROOT" ]; then
-  print_error "CHOSEN_ROOT is not set in $HVISOR_LA64_LINUX_DIR_FULL_PATH/chosen_root"
-  exit 1
-fi
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUILD PIPELINE
+# ═══════════════════════════════════════════════════════════════════════════════
 
-# Count number of zones for progress tracking
-NUM_ZONES=$(jq '.nonroot | length' "$ZONES_CONFIG")
-echo "Number of zones found in zones.json: $NUM_ZONES"
-# dump info of zones.json
-echo "Zones config:"
-jq -r '.nonroot[] | "name: \(.name), load_addr: \(.load_addr)"' "$ZONES_CONFIG"
+print_header
 
-TOTAL_STEPS=$((6 + NUM_ZONES))
-CURRENT_STEP=0
+# ── 1. hvisor-tool ────────────────────────────────────────────────────────────
+run_command \
+  "cd \"$HVISOR_TOOL_DIR\" && make ARCH=loongarch KDIR=\"$HVISOR_LA64_LINUX_DIR_FULL_PATH/linux-$CHOSEN_ROOT\" all" \
+  "hvisor-tool ${DIM}(driver + cmd)${RST}" \
+  "$CURRENT_LOG" || true
 
-unset LD_LIBRARY_PATH
+# ── 2. Copy artifacts ─────────────────────────────────────────────────────────
+run_command \
+  "cp \"$HVISOR_TOOL_DIR/driver/hvisor.ko\" \"$BUILDROOT_DIR/board/loongson/ls3a5000/rootfs_ramdisk_overlay/tool/hvisor.ko\" && \
+   cp \"$HVISOR_TOOL_DIR/tools/hvisor\" \"$BUILDROOT_DIR/board/loongson/ls3a5000/rootfs_ramdisk_overlay/tool/hvisor\"" \
+  "copy hvisor ${SYM_ARROW} buildroot overlay" \
+  "$CURRENT_LOG" || true
 
-CURRENT_STEP=$((CURRENT_STEP + 1))
+# ── 3. Nonroot rootfs ─────────────────────────────────────────────────────────
+run_command \
+  "cd $HVISOR_LA64_LINUX_DIR && ./build nonroot_setup" \
+  "nonroot rootfs" \
+  "$CURRENT_LOG" || true
 
-run_command "cd \"$HVISOR_TOOL_DIR\" && make ARCH=loongarch KDIR=\"$HVISOR_LA64_LINUX_DIR_FULL_PATH/linux-$CHOSEN_ROOT\" all" \
-  "Building hvisor kernel module and cmd tool" \
-  "$CURRENT_LOG"
+# ── 4. Nonroot defconfig ──────────────────────────────────────────────────────
+# Always run defconfig — the build script's cache handles incremental logic
+HVISOR_LA64_LINUX_FLAG="$HVISOR_LA64_LINUX_DIR_FULL_PATH/.flag"
+run_command \
+  "cd \"$HVISOR_LA64_LINUX_DIR\" && ./build def nonroot" \
+  "nonroot defconfig" \
+  "$CURRENT_LOG" || true
 
-CURRENT_STEP=$((CURRENT_STEP + 1))
-run_command "cp \"$HVISOR_TOOL_DIR/driver/hvisor.ko\" \"$BUILDROOT_DIR/board/loongson/ls3a5000/rootfs_ramdisk_overlay/tool/hvisor.ko\" && \
-             cp \"$HVISOR_TOOL_DIR/tools/hvisor\" \"$BUILDROOT_DIR/board/loongson/ls3a5000/rootfs_ramdisk_overlay/tool/hvisor\"" \
-  "Copying hvisor files" \
-  "$CURRENT_LOG"
-
-CURRENT_STEP=$((CURRENT_STEP + 1))
-run_command "cd $HVISOR_LA64_LINUX_DIR && ./build nonroot_setup" \
-  "Building nonroot rootfs" \
-  "$CURRENT_LOG"
-
-CURRENT_STEP=$((CURRENT_STEP + 1))
-run_command "cd \"$HVISOR_LA64_LINUX_DIR\" && ./build def nonroot" \
-  "Selecting nonroot kernels defconfig" \
-  "$CURRENT_LOG"
-
-# Create nonroot directory in buildroot
+# ── 5. Zone kernels ───────────────────────────────────────────────────────────
 mkdir -p "$BUILDROOT_DIR/board/loongson/ls3a5000/rootfs_ramdisk_overlay/tool/nonroot"
 
-# Read and process each zone from the configuration file
-jq -r '.nonroot[] | "name: \(.name), load_addr: \(.load_addr)"' "$ZONES_CONFIG" | while IFS= read -r line; do
-  # Skip empty lines
-  [[ -z "$line" ]] && continue
-  
-  # Extract zone name and entry point
-  zone_name=$(echo "$line" | cut -d',' -f1 | cut -d':' -f2 | tr -d ' ')
-  entry_point=$(echo "$line" | cut -d',' -f2 | cut -d':' -f2 | tr -d ' ')
-  
-  # Skip if either value is empty
-  [[ -z "$zone_name" || -z "$entry_point" ]] && continue
+jq -r '.nonroot[] | "\(.name) \(.load_addr)"' "$ZONES_CONFIG" | while read -r zone_name entry_point; do
+  [ -z "$zone_name" ] && continue
 
-  CURRENT_STEP=$((CURRENT_STEP + 1))
+  run_command \
+    "cd \"$HVISOR_LA64_LINUX_DIR\" && ./build zone nonroot \"$zone_name\" \"$entry_point\"" \
+    "kernel ${WHITE}${zone_name}${RST} ${DIM}@ ${entry_point}${RST}" \
+    "$CURRENT_LOG" || true
 
-  run_command "cd \"$HVISOR_LA64_LINUX_DIR\" && ./build zone nonroot \"$zone_name\" \"$entry_point\"" \
-    "Building ${BLUE}$zone_name${NC} zone with load addr ${YELLOW}$entry_point${NC}" \
-    "$CURRENT_LOG"
-
-  run_command "cp \"$HVISOR_LA64_LINUX_DIR/target/nonroot-$zone_name/vmlinux-$zone_name.bin\" \
-                 \"$BUILDROOT_DIR/board/loongson/ls3a5000/rootfs_ramdisk_overlay/tool/nonroot/vmlinux-$zone_name.bin\" && \
-                 cp \"$HVISOR_LA64_LINUX_DIR/target/nonroot-$zone_name/build_timestamp.txt\" \
-                 \"$BUILDROOT_DIR/board/loongson/ls3a5000/rootfs_ramdisk_overlay/tool/nonroot/${zone_name}_build_timestamp.txt\"" \
-    "Copying $zone_name files" \
-    "$CURRENT_LOG"
-
+  run_command \
+    "cp \"$HVISOR_LA64_LINUX_DIR/target/nonroot-$zone_name/vmlinux-$zone_name.bin\" \
+       \"$BUILDROOT_DIR/board/loongson/ls3a5000/rootfs_ramdisk_overlay/tool/nonroot/vmlinux-$zone_name.bin\" && \
+     cp \"$HVISOR_LA64_LINUX_DIR/target/nonroot-$zone_name/build_timestamp.txt\" \
+       \"$BUILDROOT_DIR/board/loongson/ls3a5000/rootfs_ramdisk_overlay/tool/nonroot/${zone_name}_build_timestamp.txt\"" \
+    "copy ${zone_name} ${SYM_ARROW} buildroot" \
+    "$CURRENT_LOG" || true
 done
 
-CURRENT_STEP=$((CURRENT_STEP + 1))
-run_command "cd \"$BUILDROOT_DIR\" && make -j12" \
-  "Building buildroot" \
-  "$CURRENT_LOG"
+# ── 6. Buildroot ──────────────────────────────────────────────────────────────
+run_command \
+  "cd \"$BUILDROOT_DIR\" && make -j$(nproc)" \
+  "buildroot" \
+  "$CURRENT_LOG" || true
 
-CURRENT_STEP=$((CURRENT_STEP + 1))
-run_command "cd \"$HVISOR_LA64_LINUX_DIR\" && ./build def root && ./build kernel root" \
-  "Building root kernel" \
-  "$CURRENT_LOG"
+# ── 7. Root kernel ────────────────────────────────────────────────────────────
+# Always run defconfig + build — the build script's cache handles incremental logic
+run_command \
+  "cd \"$HVISOR_LA64_LINUX_DIR\" && ./build def root && ./build kernel root" \
+  "root kernel" \
+  "$CURRENT_LOG" || true
 
-echo -e "\nBuild log saved to: ${BLUE}$CURRENT_LOG${NC}"
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUILD REPORT
+# ═══════════════════════════════════════════════════════════════════════════════
+BUILD_REPORT="$SCRIPT_DIR/BUILD_REPORT.txt"
+
+repo_info() {
+  local dir="$1"
+  [ -d "$dir/.git" ] || { echo "  (not a git repo)"; return; }
+  local branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "DETACHED")
+  local hash=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null)
+  local full=$(git -C "$dir" rev-parse HEAD 2>/dev/null)
+  local date=$(git -C "$dir" log -1 --format="%ci" 2>/dev/null)
+  local author=$(git -C "$dir" log -1 --format="%an <%ae>" 2>/dev/null)
+  local msg=$(git -C "$dir" log -1 --format="%s" 2>/dev/null)
+  local remote=$(git -C "$dir" remote get-url origin 2>/dev/null || echo "none")
+  local dirty=""
+  git -C "$dir" diff --quiet 2>/dev/null && git -C "$dir" diff --cached --quiet 2>/dev/null || dirty=" [DIRTY]"
+  echo "  Branch:  $branch"
+  echo "  Commit:  $hash ($full)"
+  echo "  Date:    $date"
+  echo "  Author:  $author"
+  echo "  Message: $msg"
+  echo "  Remote:  $remote"
+  echo "  Status:  ${dirty:-clean}"
+}
+
+{
+  echo "═══════════════════════════════════════════════════════════════════"
+  echo "  HVISOR BUILD REPORT"
+  echo "═══════════════════════════════════════════════════════════════════"
+  echo ""
+  echo "Time:    $(date '+%Y-%m-%d %H:%M:%S %Z')"
+  echo "Host:    $(hostname) ($(uname -srm))"
+  echo "User:    $(whoami)"
+  echo "Log:     $CURRENT_LOG"
+  echo ""
+  echo "─── Zones ──────────────────────────────────────────────────────"
+  jq -r '.nonroot[] | "  \(.name) @ \(.load_addr)"' "$ZONES_CONFIG"
+  echo "  root kernel:    $CHOSEN_ROOT"
+  echo "  nonroot kernel: $CHOSEN_NONROOT"
+  echo ""
+  echo "─── Repositories ───────────────────────────────────────────────"
+  for label_dir in \
+    "hvisor_uefi_packer:$SCRIPT_DIR" \
+    "hvisor:$HVISOR_SRC_DIR" \
+    "hvisor-la64-linux:$HVISOR_LA64_LINUX_DIR" \
+    "buildroot:$BUILDROOT_DIR" \
+    "hvisor-tool:$HVISOR_TOOL_DIR"; do
+    label="${label_dir%%:*}"
+    dir="${label_dir#*:}"
+    echo ""
+    echo "[$label]"
+    repo_info "$dir"
+  done
+  echo ""
+  echo "─── Toolchain ──────────────────────────────────────────────────"
+  cc=$(grep "^CONFIG_CROSS_COMPILE=" "$SCRIPT_DIR/.config" 2>/dev/null | cut -d'"' -f2)
+  echo "  Cross:  ${cc:-n/a}"
+  echo "  GCC:    $("${cc}gcc" --version 2>/dev/null | head -1 || echo "not found")"
+  echo ""
+  echo "═══════════════════════════════════════════════════════════════════"
+} > "$BUILD_REPORT"
+
+print_summary
